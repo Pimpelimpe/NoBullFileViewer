@@ -6994,6 +6994,81 @@ function docxToMd(root) {
 }
 const textToMd = (text, ext) => ['md', 'markdown'].includes(ext) ? text : text.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n');
 
+/* PDF text to Markdown: headings from font size, lists from bullet marks, paragraphs from line spacing */
+async function pdfToMd(pdf, title, onPage) {
+  const pages = [];
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const tc = await (await pdf.getPage(n)).getTextContent();
+    const items = tc.items.filter(it => it.str !== undefined && (it.str.trim() || it.hasEOL === false)).map(it => ({ s: it.str, x: it.transform[4], y: it.transform[5], size: Math.hypot(it.transform[0], it.transform[1]) || it.height || 10, w: it.width || 0 })).filter(it => it.s.trim());
+    // group into lines
+    items.sort((a, b) => b.y - a.y || a.x - b.x);
+    const lines = [];
+    for (const it of items) {
+      const l = lines.find(l => Math.abs(l.y - it.y) < Math.max(2, it.size * 0.4));
+      if (l) l.items.push(it); else lines.push({ y: it.y, items: [it] });
+    }
+    lines.sort((a, b) => b.y - a.y);
+    for (const l of lines) {
+      l.items.sort((a, b) => a.x - b.x);
+      let s = '', end = null;
+      for (const it of l.items) {
+        if (end !== null && it.x - end > it.size * 0.15 && !s.endsWith(' ') && !it.s.startsWith(' ')) s += ' ';
+        s += it.s; end = it.x + it.w;
+      }
+      l.text = s.replace(/\s+/g, ' ').trim();
+      l.size = l.items.reduce((m, i) => i.s.length > m.s.length ? i : m, l.items[0]).size;
+      l.x = l.items[0].x;
+    }
+    pages.push(lines.filter(l => l.text));
+    if (onPage) onPage(n);
+  }
+  // body size = most common size by characters
+  const count = new Map();
+  for (const p of pages) for (const l of p) { const k = Math.round(l.size * 2) / 2; count.set(k, (count.get(k) || 0) + l.text.length); }
+  if (!count.size) throw userError('This PDF has no text layer to export (it is probably scanned pictures).');
+  const body = [...count].sort((a, b) => b[1] - a[1])[0][0];
+  const blocks = [];
+  let para = null, prev = null;
+  const flush = () => { if (para) blocks.push(para); para = null; };
+  for (const p of pages) {
+    prev = null;
+    for (const l of p) {
+      const ratio = l.size / body;
+      const bullet = l.text.match(/^([•▪◦●·–\-*])\s+(.*)/), numbered = l.text.match(/^(\d{1,3})[.)]\s+(.*)/);
+      if (ratio >= 1.15 && l.text.length <= 120) {
+        flush();
+        const lvl = ratio >= 1.8 ? 1 : ratio >= 1.4 ? 2 : 3;
+        const last = blocks[blocks.length - 1];
+        if (last && last.kind === 'h' + lvl && prev && prev.head && prev.y - l.y <= l.size * 1.4) last.text += ' ' + l.text;
+        else blocks.push({ kind: 'h' + lvl, text: l.text });
+        prev = { y: l.y, size: l.size, head: true };
+        continue;
+      }
+      if (bullet || numbered) {
+        flush();
+        para = { kind: 'li', text: bullet ? '- ' + bullet[2] : numbered[1] + '. ' + numbered[2] };
+      } else {
+        const gap = prev ? prev.y - l.y : 0;
+        const cont = para && prev && !prev.head && gap > 0 && gap <= body * 1.7 && (para.kind === 'p' || (para.kind === 'li' && l.x > para.x - 1));
+        if (cont) para.text = para.text.endsWith('-') && /[a-zæøå]$/i.test(para.text.slice(0, -1)) ? para.text.slice(0, -1) + l.text : para.text + ' ' + l.text;
+        else { flush(); para = { kind: 'p', text: l.text, x: l.x }; }
+      }
+      if (para && para.kind === 'li' && para.x === undefined) para.x = l.x;
+      prev = { y: l.y, size: l.size };
+    }
+    flush(); prev = null;
+  }
+  flush();
+  let out = '', last = null;
+  for (const b of blocks) {
+    const t = b.kind === 'li' ? b.text : mdEsc(b.text);
+    const txt = b.kind[0] === 'h' ? '#'.repeat(+b.kind[1]) + ' ' + mdEsc(b.text) : t;
+    out += (last === null ? '' : last === 'li' && b.kind === 'li' ? '\n' : '\n\n') + txt;
+    last = b.kind;
+  }
+  return out.trim() + '\n';
+}
+
 /* ---------- Word ---------- */
 async function openDocx(file, stale) {
   const host = make('div'), root = host.attachShadow({ mode: 'open' });
@@ -7729,6 +7804,10 @@ async function openPdf(file, stale) {
       c.width = v.width; c.height = v.height;
       await page.render({ canvasContext: c.getContext('2d'), viewport: v, background: '#ffffff' }).promise;
       return { name: `${baseName(file)}-page-${curPage}.png`, blob: await canvasBlob(c, 'image/png') };
+    } },
+    { label: 'Markdown (.md)', run: async () => {
+      const md = await pdfToMd(pdf, baseName(file), n => toast(`Reading page ${n} of ${pdf.numPages}…`));
+      return { name: baseName(file) + '.md', blob: mdBlob(md) };
     } },
     { label: 'All text (.txt)', run: async () => {
       let out = '';
