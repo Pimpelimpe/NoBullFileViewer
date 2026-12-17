@@ -6934,6 +6934,65 @@ addEventListener('keydown', e => {
 addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drag'); });
 addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
 addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drag'); const f = e.dataTransfer.files[0]; if (f) load(f); });
+/* ---------- Markdown export ---------- */
+const mdEsc = s => s.replace(/\\/g, '\\\\').replace(/([*_`\[\]])/g, '\\$1');
+const mdCell = s => String(s).replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ').trim();
+const mdTable = rows => {
+  if (!rows.length) return '';
+  const w = Math.max(...rows.map(r => r.length)), pad = r => Array.from({ length: w }, (_, i) => mdCell(r[i] ?? ''));
+  const [head, ...rest] = rows.map(pad);
+  return ['| ' + head.join(' | ') + ' |', '| ' + head.map(() => '---').join(' | ') + ' |', ...rest.map(r => '| ' + r.join(' | ') + ' |')].join('\n');
+};
+const mdBlob = s => new Blob([s], { type: 'text/markdown' });
+function mdInline(node) {
+  let out = '';
+  for (const n of node.childNodes) {
+    if (n.nodeType === 3) { out += mdEsc(n.textContent); continue; }
+    if (n.nodeType !== 1) continue;
+    const tag = n.tagName.toLowerCase();
+    if (tag === 'br') { out += '  \n'; continue; }
+    if (tag === 'img' || tag === 'svg') continue;
+    let t = mdInline(n);
+    if (!t.trim()) { out += t; continue; }
+    if (tag === 'a' && /^(https?|mailto):/i.test(n.getAttribute('href') || '')) t = `[${t}](${n.getAttribute('href')})`;
+    else if (tag === 'span' || tag === 'b' || tag === 'i' || tag === 'strong' || tag === 'em') {
+      const cs = getComputedStyle(n), lead = t.match(/^\s*/)[0], trail = t.match(/\s*$/)[0], core = t.trim();
+      const bold = /^(bold|[6-9]00)$/.test(cs.fontWeight) || tag === 'b' || tag === 'strong';
+      const ital = cs.fontStyle === 'italic' || tag === 'i' || tag === 'em';
+      t = lead + (bold && ital ? `***${core}***` : bold ? `**${core}**` : ital ? `*${core}*` : core) + trail;
+    }
+    out += t;
+  }
+  return out.replace(/\*\*(\s*)\*\*|\*\*\*\*/g, '$1');
+}
+function docxToMd(root) {
+  const out = [];
+  const walk = el => {
+    for (const n of el.children) {
+      const tag = n.tagName.toLowerCase();
+      if (tag === 'table') {
+        out.push(mdTable([...n.querySelectorAll('tr')].map(tr => [...tr.children].map(td => [...td.querySelectorAll('p')].map(p => mdInline(p)).join(' ') || mdInline(td)))));
+      } else if (tag === 'p') {
+        const text = mdInline(n).trim(), cls = n.className || '';
+        if (!text) continue;
+        const h = cls.match(/docx_heading(\d)/i) || (/docx_title/i.test(cls) ? [0, 1] : null);
+        const num = cls.match(/docx-num-\d+-(\d+)/);
+        if (h) out.push('#'.repeat(Math.min(6, +h[1])) + ' ' + text.replace(/\*\*/g, ''));
+        else if (num || /docx_list/i.test(cls)) {
+          const lvl = num ? +num[1] : 0, numbered = /number|decimal/i.test(cls);
+          out.push('\u0000' + '  '.repeat(lvl) + (numbered ? '1. ' : '- ') + text);
+        } else out.push(text);
+      } else if (tag === 'style' || tag === 'script') continue;
+      else walk(n);
+    }
+  };
+  walk(root);
+  // list items stay on consecutive lines, everything else gets a blank line between
+  let md = '';
+  out.forEach((b, i) => { const list = b.startsWith('\u0000'); md += (i ? (list && out[i - 1].startsWith('\u0000') && /^\u0000\s*\d/.test(b) === /^\u0000\s*\d/.test(out[i - 1]) ? '\n' : '\n\n') : '') + b.replace('\u0000', ''); });
+  return md.trim() + '\n';
+}
+const textToMd = (text, ext) => ['md', 'markdown'].includes(ext) ? text : text.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n');
 
 /* ---------- Word ---------- */
 async function openDocx(file, stale) {
@@ -6954,7 +7013,10 @@ async function openDocx(file, stale) {
     else a.removeAttribute('href');
   }
   setMode('doc', file.name);
-  setExports([{ label: 'Text (.txt)', run: async () => ({ name: baseName(file) + '.txt', blob: textBlob([...body.querySelectorAll('section.docx')].map(s => s.innerText).join('\n\n')) }) }]);
+  setExports([
+    { label: 'Markdown (.md)', run: async () => ({ name: baseName(file) + '.md', blob: mdBlob(docxToMd(body)) }) },
+    { label: 'Text (.txt)', run: async () => ({ name: baseName(file) + '.txt', blob: textBlob([...body.querySelectorAll('section.docx')].map(s => s.innerText).join('\n\n')) }) }
+  ]);
   $('paper').replaceChildren(host);
   $('paper').scrollTo(0, 0);
   const page = body.querySelector('section.docx'), wrap = body.querySelector('.docx-wrapper');
@@ -7385,7 +7447,10 @@ async function openDoc(file, stale) {
   const text = docText(buf);
   if (stale()) return;
   setMode('doc', file.name);
-  setExports([{ label: 'Text (.txt)', run: async () => ({ name: baseName(file) + '.txt', blob: textBlob(text) }) }]);
+  setExports([
+    { label: 'Markdown (.md)', run: async () => ({ name: baseName(file) + '.md', blob: mdBlob(text.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n')) }) },
+    { label: 'Text (.txt)', run: async () => ({ name: baseName(file) + '.txt', blob: textBlob(text) }) }
+  ]);
   const note = make('p', 'note'), page = make('div', 'plain');
   note.textContent = 'Old .doc format: text only. Formatting, pictures and table layout are not shown.';
   for (const line of text.replace(/\n+$/, '').split('\n')) { const p = make('p'); p.textContent = line; page.append(p); }
@@ -7489,13 +7554,25 @@ const csvOf = sep => {
   }
   return new Blob(['\ufeff' + out], { type: 'text/csv' });
 };
-const sheetExports = file => ['comma', 'semicolon'].map(k => ({
+const mdOfSheet = () => {
+  const d = shown.data, rows = [];
+  for (let r = 0; r < d.nRows; r++) { const row = d.rows.get(r), cells = []; for (let c = 0; c < d.nCols; c++) cells.push(row?.get(c)?.value ?? ''); rows.push(cells); }
+  while (rows.length && rows[rows.length - 1].every(v => v === '')) rows.pop();
+  return mdTable(rows) + '\n';
+};
+const sheetExports = file => [{
+  label: 'This sheet as Markdown table (.md)',
+  run: async () => {
+    const tab = shown.sheets.length > 1 ? '-' + shown.sheets[shown.idx].name.replace(/[^\p{L}\p{N} _-]/gu, '') : '';
+    return { name: baseName(file) + tab + '.md', blob: mdBlob(mdOfSheet()) };
+  }
+}].concat(['comma', 'semicolon'].map(k => ({
   label: k === 'comma' ? 'This sheet as CSV (comma)' : 'This sheet as CSV (semicolon, for Danish Excel)',
   run: async () => {
     const tab = shown.sheets.length > 1 ? '-' + shown.sheets[shown.idx].name.replace(/[^\p{L}\p{N} _-]/gu, '') : '';
     return { name: baseName(file) + tab + '.csv', blob: csvOf(k === 'comma' ? ',' : ';') };
   }
-}));
+})));
 
 /* slide as picture: the slide is wrapped in an SVG, together with the page styles, and drawn onto a canvas */
 async function dataUrl(url) {
@@ -7527,6 +7604,15 @@ async function slidePng(i) {
 }
 const pptxExports = file => [
   { label: () => `Slide ${current + 1} as PNG`, run: async () => ({ name: `${baseName(file)}-slide-${current + 1}.png`, blob: await slidePng(current).catch(e => { throw Object.assign(e, { userMessage: 'This browser could not draw the slide as a picture.' }); }) }) },
+  { label: 'All slides as Markdown (.md)', run: async () => {
+    let out = `# ${baseName(file)}\n\n`;
+    for (let i = 0; i < deck.slides.length; i++) {
+      const dom = await slideDom(i);
+      const paras = [...dom.querySelectorAll('.tx')].flatMap(t => [...t.querySelectorAll('p')].map(p => mdInline(p).trim())).filter(Boolean).map(t => /^(\\?[•▪·]|[–-] ?)/.test(t) ? t.replace(/^(\\?[•▪·]|[–-] ?)\s*/, (m) => (/^[–-]/.test(m) ? '  - ' : '- ')) : t);
+      out += `## Slide ${i + 1}\n\n` + paras.join('\n\n') + '\n\n';
+    }
+    return { name: baseName(file) + '.md', blob: mdBlob(out) };
+  } },
   { label: 'All slide text (.txt)', run: async () => {
     let out = '';
     for (let i = 0; i < deck.slides.length; i++) {
@@ -7727,7 +7813,10 @@ async function openText(file, stale) {
   const page = make('div', 'plain'), pre = make('pre', ['txt', 'md', 'markdown', 'srt', 'vtt', 'tex'].includes(ext) ? '' : 'mono');
   pre.textContent = text; page.append(pre);
   $('paper').replaceChildren(page); $('paper').scrollTo(0, 0);
-  setExports([{ label: 'Text (.txt)', run: async () => ({ name: baseName(file) + '.txt', blob: textBlob(text) }) }]);
+  setExports([
+    { label: 'Markdown (.md)', run: async () => ({ name: baseName(file) + '.md', blob: mdBlob(textToMd(text, ext)) }) },
+    { label: 'Text (.txt)', run: async () => ({ name: baseName(file) + '.txt', blob: textBlob(text) }) }
+  ]);
 }
 
 </script>
